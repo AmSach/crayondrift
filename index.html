@@ -1,0 +1,448 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>CrayonDrift — collaborative whiteboard</title>
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<style>
+  :root {
+    --bg: #fafaf7;
+    --panel: #ffffff;
+    --ink: #1a1a1a;
+    --muted: #888;
+    --accent: #5b8def;
+    --border: #e5e5e0;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; }
+  body {
+    font: 14px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    color: var(--ink);
+    background: var(--bg);
+  }
+  #app { display: grid; grid-template-rows: 48px 1fr; height: 100vh; }
+  header {
+    display: flex; align-items: center; gap: 12px;
+    padding: 0 14px; border-bottom: 1px solid var(--border);
+    background: var(--panel);
+  }
+  header h1 { font-size: 15px; font-weight: 600; margin: 0; letter-spacing: -0.01em; }
+  header .spacer { flex: 1; }
+  header .pill {
+    font-size: 12px; padding: 4px 10px; border-radius: 12px;
+    background: #f0f0ea; color: var(--muted);
+  }
+  header .pill.live { background: #d4f4dd; color: #1c6b3a; }
+  header .pill.wait { background: #fff3cf; color: #8a6a00; }
+  button {
+    font: inherit; cursor: pointer;
+    border: 1px solid var(--border);
+    background: var(--panel); color: var(--ink);
+    border-radius: 6px; padding: 6px 10px;
+  }
+  button:hover { background: #f5f5ef; }
+  button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+  button.primary:hover { background: #4070d0; }
+  #board-wrap { position: relative; overflow: hidden; }
+  canvas { display: block; background: #fff; cursor: crosshair; }
+  #toolbar {
+    position: absolute; top: 14px; left: 14px;
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 10px; padding: 8px;
+    display: flex; flex-direction: column; gap: 6px;
+    box-shadow: 0 4px 14px rgba(0,0,0,0.06);
+  }
+  #toolbar button {
+    width: 36px; height: 36px; padding: 0;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 16px; border: 1px solid transparent;
+    background: transparent;
+  }
+  #toolbar button.active {
+    background: var(--accent); color: #fff; border-color: var(--accent);
+  }
+  #palette {
+    position: absolute; top: 14px; right: 14px;
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 10px; padding: 10px;
+    box-shadow: 0 4px 14px rgba(0,0,0,0.06);
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .swatch-row { display: grid; grid-template-columns: repeat(6, 22px); gap: 6px; }
+  .swatch {
+    width: 22px; height: 22px; border-radius: 50%;
+    border: 2px solid transparent; cursor: pointer;
+  }
+  .swatch.active { border-color: var(--ink); }
+  .size-row { display: flex; gap: 6px; align-items: center; }
+  .size-row button {
+    width: 28px; height: 28px; padding: 0;
+    border-radius: 50%;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .size-dot { background: var(--ink); border-radius: 50%; }
+  .peers {
+    position: absolute; bottom: 14px; left: 14px;
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 10px; padding: 8px 12px;
+    font-size: 12px; color: var(--muted);
+    display: flex; gap: 8px; align-items: center;
+  }
+  .peer-dot {
+    width: 10px; height: 10px; border-radius: 50%;
+    display: inline-block; margin-right: 4px;
+  }
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <h1>🖍️ CrayonDrift</h1>
+    <span id="room-label" class="pill">no room</span>
+    <span id="status" class="pill">offline</span>
+    <span class="spacer"></span>
+    <button id="create">Create room</button>
+    <button id="copy">Copy link</button>
+    <button id="undo">Undo</button>
+    <button id="redo">Redo</button>
+    <button id="clear">Clear</button>
+    <button id="export">Export PNG</button>
+  </header>
+  <div id="board-wrap">
+    <canvas id="board"></canvas>
+    <div id="toolbar">
+      <button data-tool="pen" class="active" title="Pen">✎</button>
+      <button data-tool="rect" title="Rectangle">▭</button>
+      <button data-tool="ellipse" title="Ellipse">◯</button>
+      <button data-tool="line" title="Line">╱</button>
+      <button data-tool="arrow" title="Arrow">➞</button>
+      <button data-tool="text" title="Text">T</button>
+      <button data-tool="sticky" title="Sticky note">▢</button>
+      <button data-tool="eraser" title="Eraser">⌫</button>
+    </div>
+    <div id="palette">
+      <div class="swatch-row" id="swatches"></div>
+      <div class="size-row" id="sizes"></div>
+    </div>
+    <div class="peers"><span id="peers-text">no peers</span></div>
+  </div>
+</div>
+
+<script type="module">
+import * as Y from 'https://esm.sh/yjs@13.6.18';
+import { WebrtcProvider } from 'https://esm.sh/y-webrtc@10.3.0';
+
+// ---- URL hash <-> room id ----
+function getRoom() {
+  const m = location.hash.match(/paint=([\w-]+)/);
+  return m ? m[1] : null;
+}
+function setRoom(id) {
+  location.hash = 'paint=' + id;
+}
+
+// ---- State ----
+const COLORS = ['#1a1a1a', '#ef4444', '#f59e0b', '#10b981', '#3b82f6', '#8b5cf6',
+                '#ec4899', '#14b8a6', '#84cc16', '#6b7280', '#fbbf24', '#0ea5e9'];
+const SIZES = [2, 4, 6, 10, 16];
+
+const ydoc = new Y.Doc();
+const yShapes = ydoc.getArray('shapes');
+const yMeta = ydoc.getMap('meta');
+
+let tool = 'pen';
+let color = COLORS[0];
+let strokeWidth = SIZES[1];
+let peerCount = 0;
+let drawing = null;       // in-progress shape
+let dragStart = null;
+let nextId = 1;
+let myClientId = ydoc.clientID;
+
+// ---- DOM ----
+const canvas = document.getElementById('board');
+const ctx = canvas.getContext('2d');
+const status = document.getElementById('status');
+const peersText = document.getElementById('peers-text');
+const roomLabel = document.getElementById('room-label');
+
+// toolbar
+document.querySelectorAll('#toolbar button').forEach(b => {
+  b.addEventListener('click', () => {
+    document.querySelectorAll('#toolbar button').forEach(x => x.classList.remove('active'));
+    b.classList.add('active');
+    tool = b.dataset.tool;
+    canvas.style.cursor = tool === 'eraser' ? 'cell' : 'crosshair';
+  });
+});
+
+// palette
+const swatches = document.getElementById('swatches');
+COLORS.forEach((c, i) => {
+  const s = document.createElement('div');
+  s.className = 'swatch' + (i === 0 ? ' active' : '');
+  s.style.background = c;
+  s.title = c;
+  s.onclick = () => {
+    document.querySelectorAll('.swatch').forEach(x => x.classList.remove('active'));
+    s.classList.add('active');
+    color = c;
+    if (tool === 'eraser') tool = 'pen';
+    document.querySelector(`[data-tool="${tool}"]`).click();
+  };
+  swatches.appendChild(s);
+});
+
+const sizesEl = document.getElementById('sizes');
+SIZES.forEach((sz, i) => {
+  const b = document.createElement('button');
+  b.title = sz + 'px';
+  const dot = document.createElement('div');
+  dot.className = 'size-dot';
+  dot.style.width = dot.style.height = Math.min(16, sz + 2) + 'px';
+  b.appendChild(dot);
+  if (i === 1) b.classList.add('active');
+  b.onclick = () => {
+    document.querySelectorAll('.size-row button').forEach(x => x.classList.remove('active'));
+    b.classList.add('active');
+    strokeWidth = sz;
+  };
+  sizesEl.appendChild(b);
+});
+
+// header buttons
+document.getElementById('create').onclick = () => {
+  const id = Math.random().toString(36).slice(2, 10);
+  setRoom(id);
+  location.reload();
+};
+document.getElementById('copy').onclick = async () => {
+  await navigator.clipboard.writeText(location.href);
+  const t = document.getElementById('copy');
+  t.textContent = 'Copied!';
+  setTimeout(() => t.textContent = 'Copy link', 1200);
+};
+document.getElementById('clear').onclick = () => {
+  if (confirm('Clear the entire board for everyone?')) {
+    ydoc.transact(() => { yShapes.delete(0, yShapes.length); });
+  }
+};
+document.getElementById('export').onclick = () => {
+  // render to PNG via offscreen canvas
+  const link = document.createElement('a');
+  link.download = 'crayondrift-' + Date.now() + '.png';
+  link.href = canvas.toDataURL('image/png');
+  link.click();
+};
+
+// ---- Yjs UndoManager (scoped to local user) ----
+const undoMgr = new Y.UndoManager(yShapes, {
+  captureTimeout: 400,
+  trackedOrigins: new Set([null, 'undo', 'redo']),
+});
+
+// ---- Resize canvas to viewport ----
+function resize() {
+  const wrap = document.getElementById('board-wrap');
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = wrap.clientWidth * dpr;
+  canvas.height = wrap.clientHeight * dpr;
+  canvas.style.width = wrap.clientWidth + 'px';
+  canvas.style.height = wrap.clientHeight + 'px';
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  render();
+}
+window.addEventListener('resize', resize);
+new ResizeObserver(resize).observe(document.getElementById('board-wrap'));
+
+// ---- Rendering ----
+function render() {
+  const wrap = document.getElementById('board-wrap');
+  const w = wrap.clientWidth, h = wrap.clientHeight;
+  ctx.clearRect(0, 0, w, h);
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(0, 0, w, h);
+  for (const s of yShapes.toArray()) drawShape(ctx, s);
+  if (drawing) drawShape(ctx, drawing);
+}
+
+function drawShape(c, s) {
+  c.save();
+  c.strokeStyle = s.color;
+  c.fillStyle = s.color;
+  c.lineWidth = s.width;
+  c.lineCap = 'round';
+  c.lineJoin = 'round';
+  if (s.type === 'pen' || s.type === 'eraser') {
+    if (s.type === 'eraser') c.globalCompositeOperation = 'destination-out';
+    if (s.points && s.points.length > 1) {
+      c.beginPath();
+      c.moveTo(s.points[0][0], s.points[0][1]);
+      for (let i = 1; i < s.points.length; i++) c.lineTo(s.points[i][0], s.points[i][1]);
+      c.stroke();
+    }
+  } else if (s.type === 'rect') {
+    c.strokeRect(s.x, s.y, s.w, s.h);
+  } else if (s.type === 'ellipse') {
+    c.beginPath();
+    c.ellipse(s.x + s.w / 2, s.y + s.h / 2, Math.abs(s.w / 2), Math.abs(s.h / 2), 0, 0, Math.PI * 2);
+    c.stroke();
+  } else if (s.type === 'line') {
+    c.beginPath();
+    c.moveTo(s.x, s.y);
+    c.lineTo(s.x + s.w, s.y + s.h);
+    c.stroke();
+  } else if (s.type === 'arrow') {
+    c.beginPath();
+    c.moveTo(s.x, s.y);
+    c.lineTo(s.x + s.w, s.y + s.h);
+    c.stroke();
+    // arrow head
+    const ang = Math.atan2(s.h, s.w);
+    const ah = Math.max(8, s.width * 2.5);
+    c.beginPath();
+    c.moveTo(s.x + s.w, s.y + s.h);
+    c.lineTo(s.x + s.w - ah * Math.cos(ang - 0.4), s.y + s.h - ah * Math.sin(ang - 0.4));
+    c.moveTo(s.x + s.w, s.y + s.h);
+    c.lineTo(s.x + s.w - ah * Math.cos(ang + 0.4), s.y + s.h - ah * Math.sin(ang + 0.4));
+    c.stroke();
+  } else if (s.type === 'text') {
+    c.font = (s.width * 4 + 12) + 'px -apple-system, system-ui, sans-serif';
+    c.textBaseline = 'top';
+    c.fillText(s.text || '', s.x, s.y);
+  } else if (s.type === 'sticky') {
+    c.fillStyle = s.color;
+    c.fillRect(s.x, s.y, s.w || 160, s.h || 120);
+    c.fillStyle = '#1a1a1a';
+    c.font = '14px -apple-system, system-ui, sans-serif';
+    c.textBaseline = 'top';
+    c.fillText(s.text || 'note', s.x + 10, s.y + 10);
+  }
+  c.restore();
+}
+
+// ---- Pointer interactions ----
+function getPos(e) {
+  const r = canvas.getBoundingClientRect();
+  return [e.clientX - r.left, e.clientY - r.top];
+}
+
+canvas.addEventListener('pointerdown', e => {
+  canvas.setPointerCapture(e.pointerId);
+  const [x, y] = getPos(e);
+  dragStart = [x, y];
+  if (tool === 'text') {
+    const text = prompt('Text:');
+    if (text) {
+      addShape({ type: 'text', x, y, w: 0, h: 0, color, width: strokeWidth, text });
+    }
+    dragStart = null;
+    return;
+  }
+  if (tool === 'sticky') {
+    const text = prompt('Sticky note:') || '';
+    addShape({ type: 'sticky', x, y, w: 160, h: 120, color, width: strokeWidth, text });
+    dragStart = null;
+    return;
+  }
+  if (tool === 'pen' || tool === 'eraser') {
+    drawing = { type: tool, points: [[x, y]], color, width: strokeWidth };
+  } else {
+    drawing = { type: tool, x, y, w: 0, h: 0, color, width: strokeWidth };
+  }
+  render();
+});
+
+canvas.addEventListener('pointermove', e => {
+  if (!drawing) return;
+  const [x, y] = getPos(e);
+  if (drawing.type === 'pen' || drawing.type === 'eraser') {
+    drawing.points.push([x, y]);
+  } else {
+    drawing.w = x - dragStart[0];
+    drawing.h = y - dragStart[1];
+  }
+  render();
+});
+
+canvas.addEventListener('pointerup', e => {
+  if (!drawing) return;
+  // Normalize negative w/h
+  if (drawing.type !== 'pen' && drawing.type !== 'eraser') {
+    if (drawing.w < 0) { drawing.x += drawing.w; drawing.w = -drawing.w; }
+    if (drawing.h < 0) { drawing.y += drawing.h; drawing.h = -drawing.h; }
+  }
+  if (drawing.type === 'pen' || drawing.type === 'eraser' || drawing.w > 2 || drawing.h > 2) {
+    addShape(drawing);
+  }
+  drawing = null;
+  dragStart = null;
+  render();
+});
+
+function addShape(shape) {
+  ydoc.transact(() => { yShapes.push([shape]); }, null);
+}
+
+// ---- Undo/redo ----
+document.getElementById('undo').onclick = () => undoMgr.undo();
+document.getElementById('redo').onclick = () => undoMgr.redo();
+
+// ---- Yjs observe ----
+yShapes.observeDeep(() => render());
+
+// ---- Room + provider ----
+let room = getRoom();
+let provider = null;
+
+if (room) {
+  startProvider(room);
+} else {
+  status.textContent = 'click "Create room" to start';
+  status.classList.add('wait');
+  resize();
+}
+
+function startProvider(roomId) {
+  try {
+    provider = new WebrtcProvider('crayondrift-' + roomId, ydoc, {
+      signaling: ['wss://signaling.yjs.dev', 'wss://y-webrtc-signaling-eu.herokuapp.com'],
+    });
+    provider.awareness.setLocalStateField('user', {
+      name: 'anon-' + ydoc.clientID.toString(36).slice(0, 4),
+      color: COLORS[Math.floor(Math.random() * COLORS.length)],
+    });
+    provider.awareness.on('change', () => {
+      const states = Array.from(provider.awareness.getStates().values());
+      peerCount = states.length;
+      peersText.innerHTML = states.map(s =>
+        `<span class="peer-dot" style="background:${s.user?.color || '#888'}"></span>${s.user?.name || '?'}`
+      ).join(' &nbsp; ');
+    });
+    provider.on('status', evt => {
+      status.textContent = evt.connected ? `live · room ${roomId}` : 'connecting…';
+      status.classList.toggle('live', evt.connected);
+      status.classList.toggle('wait', !evt.connected);
+    });
+    roomLabel.textContent = `room ${roomId}`;
+  } catch (err) {
+    status.textContent = 'offline (no WebRTC)';
+    status.classList.add('wait');
+    roomLabel.textContent = `room ${roomId} (local)`;
+  }
+  resize();
+}
+
+// ---- Embed API ----
+window.addEventListener('message', e => {
+  if (e.data?.type !== 'crayondrift:cmd') return;
+  const { cmd, shape } = e.data;
+  if (cmd === 'addShape' && shape) addShape(shape);
+  else if (cmd === 'clear') ydoc.transact(() => yShapes.delete(0, yShapes.length));
+  else if (cmd === 'getState') {
+    window.parent.postMessage({ type: 'crayondrift:state', shapes: yShapes.toArray() }, '*');
+  }
+});
+</script>
+</body>
+</html>
